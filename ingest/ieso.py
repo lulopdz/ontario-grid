@@ -64,6 +64,10 @@ def _t(e, tag):
     return e.findtext(NS + tag)
 
 
+def _f(v):
+    return float(v) if v and v.strip() else None
+
+
 # --- Zonal prices ---------------------------------------------------------------------------
 
 def da_prices(day):
@@ -79,7 +83,9 @@ def da_prices(day):
             if _t(comp, "PriceComponent") != "Zonal Price":
                 continue
             for dh in comp.findall(NS + "DeliveryHour"):
-                rows.append((f"{day:%Y-%m-%d}", int(_t(dh, "Hour")), name, float(_t(dh, "LMP"))))
+                lmp = _f(_t(dh, "LMP"))
+                if lmp is not None:
+                    rows.append((f"{day:%Y-%m-%d}", int(_t(dh, "Hour")), name, lmp))
     return pd.DataFrame(rows, columns=["date", "he", "zone", "da"])
 
 
@@ -91,7 +97,7 @@ def rt_prices(day, he):
         return None
     rows = []
     for zone in ET.fromstring(body).iter(NS + "TransactionZone"):
-        prices = [float(_t(ip, "ZonalPrice")) for ip in zone.findall(NS + "IntervalPrice")]
+        prices = [p for ip in zone.findall(NS + "IntervalPrice") if (p := _f(_t(ip, "ZonalPrice"))) is not None]
         if len(prices) < 12:
             return None
         rows.append((f"{day:%Y-%m-%d}", he, _t(zone, "ZoneName").replace(":HUB", ""), sum(prices) / len(prices)))
@@ -112,7 +118,7 @@ def generation(year):
             row = {"date": date, "he": int(_t(hour, "Hour"))}
             for ft in hour.findall(NS + "FuelTotal"):
                 out = ft.find(NS + "EnergyValue").findtext(NS + "Output")
-                row[_t(ft, "Fuel").lower()] = float(out) if out not in (None, "") else None
+                row[_t(ft, "Fuel").lower()] = _f(out)
             rows.append(row)
     df = pd.DataFrame(rows)
     return df.reindex(columns=["date", "he", *FUELS])
@@ -172,7 +178,9 @@ def adequacy(name):
 
     def hourly(path, leaf, value="EnergyMW"):
         node = doc.find(path)
-        return {} if node is None else {int(_t(e, "DeliveryHour")): float(_t(e, value)) for e in node.findall(NS + leaf)}
+        return {} if node is None else {
+            int(_t(e, "DeliveryHour")): v for e in node.findall(NS + leaf) if (v := _f(_t(e, value))) is not None
+        }
 
     series = {
         "forecast_demand": hourly(f"{NS}ForecastDemand/{NS}OntarioDemand/{NS}ForecastOntDemand", "Demand"),
@@ -240,7 +248,7 @@ def virtual_transactions(day):
         for h in _children(vt, hours):
             row = {"date": f"{day:%Y-%m-%d}", "he": int(_text(h, "DeliveryHour")), "zone": zone}
             for t in _children(h, tx):
-                row[VT_TYPES.get(_text(t, "Type"), _text(t, "Type"))] = float(_text(t, "Value"))
+                row[VT_TYPES.get(_text(t, "Type"), _text(t, "Type"))] = _f(_text(t, "Value"))
             rows.append(row)
     return pd.DataFrame(rows).reindex(columns=["date", "he", "zone", *dict.fromkeys(VT_TYPES.values())])
 
@@ -250,7 +258,7 @@ def virtual_price_delta(day):
     root = _xml(f"PriceDeltaVirtualTransactionDaily/PUB_PriceDeltaVirtualTransactionDaily_{day:%Y%m%d}.xml")
     if root is None:
         return None
-    rows = [(f"{day:%Y-%m-%d}", _text(z, "Name"), float(_text(z, "PriceDelta"))) for z in root.iter() if _L(z) == "Zone"]
+    rows = [(f"{day:%Y-%m-%d}", _text(z, "Name"), _f(_text(z, "PriceDelta"))) for z in root.iter() if _L(z) == "Zone"]
     return pd.DataFrame(rows, columns=["date", "zone", "price_delta"])
 
 
@@ -272,7 +280,7 @@ def vg_forecast(published_day):
                 for fc in _children(res, "EnergyForecast"):
                     for iv in _children(fc, "ForecastInterval"):
                         rows.append((_text(fc, "ForecastDate"), int(_text(iv, "ForecastHour")), org_type,
-                                     _text(fuel, "FuelType").lower(), _text(res, "ZoneName"), float(_text(iv, "MWOutput")), stamp))
+                                     _text(fuel, "FuelType").lower(), _text(res, "ZoneName"), _f(_text(iv, "MWOutput")), stamp))
     return pd.DataFrame(rows, columns=["date", "he", "organization", "fuel", "zone", "mw", "forecast_at"])
 
 
@@ -295,9 +303,11 @@ def shadow_prices(day, market):
             hours = [c for c in sp if _L(c) == "Hour"]
             prices = [c for c in sp if _L(c) == "ShadowPrice"]
             for h, p in zip(hours, prices):
-                rows.append((f"{day:%Y-%m-%d}", int(h.text), name, float(p.text), int(_text(hp, "RunNo") or 1)))
+                val = _f(p.text)
+                if val is not None:
+                    rows.append((f"{day:%Y-%m-%d}", int(h.text), name, val, int(_text(hp, "RunNo") or 1)))
         else:
-            vals = [float(_text(iv, "ShadowPrice")) for iv in _children(hp, "IntervalShadowPrices")]
+            vals = [v for iv in _children(hp, "IntervalShadowPrices") if (v := _f(_text(iv, "ShadowPrice"))) is not None]
             if vals:
                 rows.append((f"{day:%Y-%m-%d}", int(_text(hp, "DeliveryHour")), name, sum(vals) / len(vals), None))
     df = pd.DataFrame(rows, columns=["date", "he", "constraint", "shadow_price", "run"])
@@ -315,9 +325,11 @@ def _intertie_points(root, hourly_tag, value_tag, he=None, day=None):
                 continue
             items = _children(comp, hourly_tag)
             if he is None:
-                rows += [(day, int(_text(i, "DeliveryHour")), point, float(_text(i, value_tag))) for i in items]
-            elif items:
-                rows.append((day, he, point, sum(float(_text(i, value_tag)) for i in items) / len(items)))
+                rows += [(day, int(_text(i, "DeliveryHour")), point, v) for i in items if (v := _f(_text(i, value_tag))) is not None]
+            else:
+                vals = [v for i in items if (v := _f(_text(i, value_tag))) is not None]
+                if len(vals) >= 12:
+                    rows.append((day, he, point, sum(vals) / len(vals)))
     return rows
 
 
@@ -355,7 +367,7 @@ def generator_output(day):
                 for item in block:
                     h, v = _text(item, "Hour"), _text(item, "EnergyMW")
                     if h:
-                        hours.setdefault(int(h), {})[col] = float(v) if v not in (None, "") else None
+                        hours.setdefault(int(h), {})[col] = _f(v)
         rows += [{"date": f"{day:%Y-%m-%d}", "he": h, "generator": name, "fuel": (fuel or "").lower(), **v} for h, v in hours.items()]
     return pd.DataFrame(rows).reindex(columns=["date", "he", "generator", "fuel", *parts.values()])
 
